@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
-"""Offline unit tests (0 GPU, 0 external network) for final-battle RL Plan B1 edits:
-  1. R.advantages single-sided clamping for max_turns & fatal (keeping ordinary wrong negative).
-  2. is_yesno_gold + R.combine + Roller.one() evidence_judge gating vs hit/dev parity.
-  3. Policy.__init__ optimizer.pt resume overriding saved lr with new --lr (1.5e-5).
-  4. Mock HTTP tests for SUMMARY_VERSION=v1 vs v3.1 (default v1 parity, v3.1 fixed payload
-     immune to SUMMARY_EXTRA_BODY, pipeline thread-local question suffix stripping,
-     text_search_v3_100w cache namespace isolation, all-passage failure -> Tool execution error
-     without [:500] fallback, RAW_LOG_DB reuse, and V3_100W_PROMPT parity).
+"""Offline unit tests for RL advantages, policy masking/resume, and text search.
+Uses fake models and loopback mock HTTP, with no GPU or external API calls.
 """
 from __future__ import annotations
 
@@ -43,37 +37,82 @@ from rl import train_grpo as G  # noqa: E402
 
 
 class TestAdvantagesClamping(unittest.TestCase):
-    def test_rloo_clamps_max_turns_and_fatal_only(self):
+    def test_rloo_and_grpo_keep_max_turns_advantage_negative(self):
         group = [
             {"reward": 1.0, "stop": "response", "fatal": False},
             {"reward": 0.0, "stop": "response", "fatal": False},
             {"reward": 0.0, "stop": "max_turns", "fatal": False},
             {"reward": 0.0, "stop": "fatal", "fatal": True},
         ]
-        clamped_flags = [r["fatal"] or r["stop"] == "max_turns" for r in group]
-        adv = R.advantages([r["reward"] for r in group], clamped_flags, estimator="rloo")
-        self.assertGreater(adv[0], 0.0)
-        self.assertLess(adv[1], 0.0)
-        self.assertEqual(adv[2], 0.0)
-        self.assertEqual(adv[3], 0.0)
-        # Ensure r["fatal"] itself is NOT mutated for max_turns
-        self.assertFalse(group[2]["fatal"])
-        self.assertTrue(group[3]["fatal"])
+        for estimator in ("rloo", "grpo"):
+            with self.subTest(estimator=estimator):
+                adv = R.advantages(
+                    [r["reward"] for r in group],
+                    [r["fatal"] for r in group],
+                    estimator,
+                )
+                self.assertGreater(adv[0], 0.0)
+                self.assertLess(adv[1], 0.0)
+                self.assertLess(adv[2], 0.0)
+                self.assertEqual(adv[3], 0.0)
 
-    def test_grpo_clamps_max_turns_and_fatal_only(self):
-        group = [
-            {"reward": 1.0, "stop": "response", "fatal": False},
-            {"reward": 0.2, "stop": "response", "fatal": False},
-            {"reward": 0.0, "stop": "response", "fatal": False},
-            {"reward": 0.0, "stop": "max_turns", "fatal": False},
-            {"reward": 0.0, "stop": "fatal", "fatal": True},
+
+class TestWrongResponsePositiveAdvMasking(unittest.TestCase):
+    def test_mask_only_positive_advantage_wrong_final_responses(self):
+        for stop, acc, adv, expected in (
+            ("response", 0, 0.5, True),
+            ("response", 1, 0.5, False),
+            ("response", 0, 0.0, False),
+            ("response", 0, -0.5, False),
+            ("max_turns", 0, 0.5, False),
+        ):
+            with self.subTest(stop=stop, acc=acc, adv=adv):
+                self.assertIs(
+                    G._should_mask_wrong_response({"stop": stop, "acc": acc, "adv": adv}),
+                    expected,
+                )
+
+    def test_encode_masks_final_wrong_turn_and_retains_prior_tool_call(self):
+        policy = object.__new__(G.Policy)
+        policy.args = argparse.Namespace(max_seq_len=32)
+        policy.torch = types.SimpleNamespace(tensor=lambda values, device: values)
+        policy.rn = types.SimpleNamespace(
+            contents_to_template=lambda contents: (contents, []),
+            _processor=None,
+            _tokenizer=None,
+            _system=None,
+            _tools=None,
+            _template=types.SimpleNamespace(
+                mm_plugin=types.SimpleNamespace(process_messages=lambda msgs, *_: msgs),
+                encode_multiturn=lambda _, msgs, *_args: [
+                    ([10 + turn], response_tokens[msg["content"]])
+                    for turn, msg in enumerate(msgs[1::2])
+                ],
+            ),
+        )
+        tool_call = '<tool_call>{"name": "text_search"}</tool_call>'
+        response = "<response>wrong</response>"
+        response_tokens = {tool_call: [20, 21], response: [30, 31]}
+        prompt = {"role": "user", "content": "Question"}
+        final = {"role": "assistant", "content": response}
+        contents = [
+            prompt,
+            {"role": "assistant", "content": tool_call},
+            {"role": "user", "content": "Tool observation"},
+            final,
         ]
-        clamped_flags = [r["fatal"] or r["stop"] == "max_turns" for r in group]
-        adv = R.advantages([r["reward"] for r in group], clamped_flags, estimator="grpo")
-        self.assertGreater(adv[0], 0.0)
-        self.assertLess(adv[2], 0.0)
-        self.assertEqual(adv[3], 0.0)
-        self.assertEqual(adv[4], 0.0)
+        ids, mask, _ = policy.encode(contents, fatal_turn=None, mask_last_turn=True)
+        self.assertEqual(ids, [[10, 20, 21, 11, 30, 31]])
+        self.assertEqual(mask, [0, 1, 1, 0, 0, 0])
+        self.assertIsNone(policy.encode([prompt, final], fatal_turn=None, mask_last_turn=True))
+        self.assertEqual(
+            policy.encode(contents, fatal_turn=None, mask_last_turn=False)[1],
+            [0, 1, 1, 0, 1, 1],
+        )
+        self.assertEqual(
+            policy.encode(contents, fatal_turn=1, mask_last_turn=False)[1],
+            [0, 1, 1, 0, 0, 0],
+        )
 
 
 class TestYesNoAndShortGoldEvidence(unittest.TestCase):
@@ -261,6 +300,10 @@ class _ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
     def setUp(self):
+        # Raw-log tests opt in with their own temporary database.
+        raw_log_env = mock.patch.dict(os.environ, {"RAW_LOG_DB": ""})
+        raw_log_env.start()
+        self.addCleanup(raw_log_env.stop)
         self.state = _MockHTTPState()
         state = self.state
 
@@ -338,7 +381,7 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
             ref_prompt = src[start:end]
             self.assertEqual(search.V3_100W_PROMPT, ref_prompt)
 
-    def test_v1_default_and_v31_payload_and_cache_isolation(self):
+    def test_v1_default_and_v31_v4_payload_and_cache_isolation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_db = os.path.join(tmpdir, "cache.sqlite")
             env_patch = {
@@ -403,6 +446,49 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                 search.text_search("Mount Fuji height", top_k=2)
                 self.assertEqual(len(self.state.search_calls), 3)
 
+                os.environ["SUMMARY_VERSION"] = "v4"
+                self.assertEqual(config.get_summary_version(), "v4")
+                question = pipeline._clean_question(
+                    "What is the height in meters? [HINT - for this run only] Use French. "
+                    "[PRIVILEGED REFERENCE ANSWER] secret"
+                )
+                search.set_current_question(question)
+                query = "Mount Fuji height"
+                with mock.patch.object(config, "SUMMARY_EXTRA_BODY", {"top_p": 0.95}), \
+                        mock.patch.object(config, "LLM_EXTRA_BODY", {"max_tokens": 999}):
+                    out_v4 = search.text_search(query, top_k=2)
+                self.assertTrue(out_v4.startswith("Tool execution result:"))
+                self.assertEqual(len(self.state.search_calls), 4)
+                self.assertEqual(len(self.state.summary_calls), 8)
+                first_page = next(
+                    call for call in self.state.summary_calls[6:]
+                    if "Webpage Title: Test Page 1" in call["messages"][0]["content"]
+                )
+                v4_msg = first_page["messages"][0]["content"]
+                self.assertIn("Question Attribute Hint", v4_msg)
+                self.assertIn("What is the height in meters?", v4_msg)
+                self.assertNotIn("Use French", v4_msg)
+                self.assertNotIn("secret", v4_msg)
+                self.assertEqual(first_page, {
+                    "model": "summariser",
+                    "messages": [{"role": "user", "content": search.V4_PROMPT.format(
+                        query=query, q=question, title="Test Page 1",
+                        content=("A" * 800)[:config.SUMMARY_CONTENT_MAX_CHARS],
+                    )}],
+                    "max_tokens": 256,
+                    "temperature": 0.2,
+                    "top_p": 0.8,
+                    "top_k": 20,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                })
+                self.assertEqual(search.text_search(f"  {query}  ", top_k=2), out_v4)
+                self.assertEqual(len(self.state.search_calls), 4)
+                self.assertEqual(len(self.state.summary_calls), 8)
+                search.set_current_question("Which prefecture is it in?")
+                search.text_search(query, top_k=2)
+                self.assertEqual(len(self.state.search_calls), 5)
+                self.assertEqual(len(self.state.summary_calls), 10)
+
                 # Inspect SQLite cache table directly to verify namespaces
                 con = sqlite3.connect(cache_db)
                 rows = con.execute("SELECT tool, k FROM cache").fetchall()
@@ -410,6 +496,8 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                 tools_seen = [r[0] for r in rows]
                 self.assertEqual(tools_seen.count("text_search"), 1)
                 self.assertEqual(tools_seen.count("text_search_v3_100w"), 2)
+                self.assertEqual(tools_seen.count("text_search_v4"), 2)
+                self.assertIn(("text_search_v4", tool_cache.key("text_search_v4", query, 2, question)), rows)
                 keys_seen = {r[1] for r in rows}
                 self.assertIn(
                     tool_cache.key("text_search_v3_100w", "Mount Fuji height", 2, "What is the height in meters?"),
@@ -422,11 +510,37 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                     config.get_summary_version()
                 os.environ.pop("SUMMARY_VERSION", None)
 
+    def test_v4_direct_summary_retries_and_returns_placeholder(self):
+        question = "How high are the wings?"
+        search.set_current_question(question)
+        failed_response = types.SimpleNamespace(status_code=500, text="AAAA")
+        with mock.patch.dict(os.environ, {"SUMMARY_VERSION": "v4"}), \
+                mock.patch.object(search.requests, "post", return_value=failed_response) as post, \
+                mock.patch.object(search.time, "sleep") as sleep, \
+                self.assertLogs(search.logger, level="WARNING") as logs:
+            out = search.summarize_with_qwen("AAAA", "building", "")
+        self.assertEqual(out, "(Summary unavailable for this passage.)")
+        self.assertNotIn("AAAA", "\n".join(logs.output))
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(1.5), mock.call(3.0)])
+        for call in post.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], 90)
+            self.assertEqual(
+                call.kwargs["json"]["messages"][0]["content"],
+                search.V4_PROMPT.format(query="building", q=question, title="", content="AAAA"),
+            )
+
     def test_v31_all_passages_failed_returns_error_no_fallback_and_no_cache(self):
+        self._check_all_passages_failed("v3.1")
+
+    def test_v4_all_passages_failed_returns_error_no_fallback_and_no_cache(self):
+        self._check_all_passages_failed("v4")
+
+    def _check_all_passages_failed(self, version):
         self.state.summary_status = 500
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_db = os.path.join(tmpdir, "cache.sqlite")
-            with mock.patch.dict(os.environ, {"TOOL_CACHE_DB": cache_db, "SUMMARY_VERSION": "v3.1"}, clear=False), \
+            with mock.patch.dict(os.environ, {"TOOL_CACHE_DB": cache_db, "SUMMARY_VERSION": version}, clear=False), \
                     mock.patch.object(config, "DEEPSEEK_API_KEY", "fake-ds-key"), \
                     mock.patch.object(config, "DEEPSEEK_API_BASE", self.base_url), \
                     mock.patch.object(config, "QWEN_API_BASE", f"{self.base_url}/v1"), \
@@ -434,8 +548,11 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                     mock.patch.object(search.time, "sleep", return_value=None):
                 search.set_current_question("How tall?")
                 out = search.text_search("fail query", top_k=2)
-                self.assertTrue(out.startswith("Tool execution error:"))
-                self.assertNotIn("AAAA", out)  # MUST NOT silently truncate content[:500]
+                self.assertEqual(
+                    out, "Tool execution error:\nLocal 27B summariser failed for all passages."
+                )
+                self.assertNotIn("AAAA", out)
+                self.assertEqual(len(self.state.summary_calls), 6)
                 # Must not be cached
                 con = sqlite3.connect(cache_db)
                 cnt = con.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
@@ -443,6 +560,12 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                 self.assertEqual(cnt, 0)
 
     def test_v31_raw_log_db_reuse_skips_deepseek_search(self):
+        self._check_raw_log_db_reuse("v3.1", search.V3_100W_PROMPT)
+
+    def test_v4_raw_log_db_reuse_skips_deepseek_search(self):
+        self._check_raw_log_db_reuse("v4", search.V4_PROMPT)
+
+    def _check_raw_log_db_reuse(self, version, prompt):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_db = os.path.join(tmpdir, "cache.sqlite")
             raw_db = os.path.join(tmpdir, "raw.sqlite")
@@ -461,7 +584,7 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
             con.close()
             with mock.patch.dict(
                 os.environ,
-                {"TOOL_CACHE_DB": cache_db, "RAW_LOG_DB": raw_db, "SUMMARY_VERSION": "v3.1"},
+                {"TOOL_CACHE_DB": cache_db, "RAW_LOG_DB": raw_db, "SUMMARY_VERSION": version},
                 clear=False,
             ), \
                     mock.patch.object(config, "DEEPSEEK_API_KEY", "fake-ds-key"), \
@@ -474,6 +597,15 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                 self.assertEqual(len(self.state.search_calls), 0, "RAW_LOG_DB hit must skip DeepSeek search")
                 self.assertEqual(len(self.state.summary_calls), 1)
                 self.assertIn("Saved Raw", out)
+                self.assertEqual(
+                    self.state.summary_calls[0]["messages"][0]["content"],
+                    prompt.format(
+                        query="cached raw query", q="What year?",
+                        title="Saved Raw", content="Raw content",
+                    ),
+                )
+                with sqlite3.connect(raw_db) as con:
+                    self.assertEqual(con.execute("SELECT COUNT(*) FROM raw").fetchone()[0], 1)
 
     def test_pipeline_thread_local_question_stripping_and_cleanup(self):
         captured = {}
@@ -553,9 +685,13 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
             )
             con.commit()
             con.close()
-            with mock.patch.dict(os.environ, {"TOOL_CACHE_DB": cache_db, "SUMMARY_VERSION": "v3.1"}, clear=False):
-                out = search.image_search_bytes(img)
-                self.assertIn("Cached Hit", out)
+            for version in ("v3.1", "v4"):
+                with self.subTest(version=version), mock.patch.dict(
+                    os.environ, {"TOOL_CACHE_DB": cache_db, "SUMMARY_VERSION": version}
+                ), mock.patch.object(search, "_image_search_bytes_uncached") as uncached:
+                    out = search.image_search_bytes(img)
+                    self.assertIn("Cached Hit", out)
+                    uncached.assert_not_called()
 
 
 if __name__ == "__main__":

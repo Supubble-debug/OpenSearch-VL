@@ -301,6 +301,15 @@ def summarize(groups: Dict[str, List[Dict[str, Any]]], prefix: str) -> Dict[str,
 # ---------------------------------------------------------------------------------------- policy
 
 
+def _should_mask_wrong_response(sample: Dict[str, Any]) -> bool:
+    """Mask the final wrong <response> turn when evidence_judge gave positive advantage to an acc==0 rollout."""
+    return bool(
+        sample.get("stop") == "response"
+        and not sample.get("acc")
+        and float(sample.get("adv", 0.0)) > 0.0
+    )
+
+
 class Policy:
     def __init__(self, args: argparse.Namespace, roller: Roller) -> None:
         import torch
@@ -341,7 +350,9 @@ class Policy:
         else:
             log.info("initialized optimizer (effective lr=%g)", self.opt.param_groups[0]["lr"])
 
-    def encode(self, contents: List[Dict[str, Any]], fatal_turn: Any):
+    def encode(
+        self, contents: List[Dict[str, Any]], fatal_turn: Any, mask_last_turn: bool = False
+    ):
         """SFT-identical rendering -> (input_ids, loss mask, mm inputs) or None if too long/empty."""
         torch = self.torch
         rn = self.rn
@@ -364,8 +375,9 @@ class Policy:
             return None
         ids: List[int] = []
         mask: List[int] = []
+        last_turn = len(pairs) - 1
         for turn, (p, r) in enumerate(pairs):
-            trainable = fatal_turn is None or turn < fatal_turn
+            trainable = (fatal_turn is None or turn < fatal_turn) and not (mask_last_turn and turn == last_turn)
             ids += p + r
             mask += [0] * len(p) + [int(trainable)] * len(r)
         if not any(mask) or len(ids) > self.args.max_seq_len:
@@ -417,7 +429,9 @@ class Policy:
         self.model.train()
         with torch.no_grad():
             for i, s in enumerate(work):
-                enc = self.encode(s["contents"], s["fatal_turn"])
+                enc = self.encode(
+                    s["contents"], s["fatal_turn"], mask_last_turn=_should_mask_wrong_response(s)
+                )
                 if enc is None:
                     skipped += 1
                     continue
@@ -439,7 +453,9 @@ class Policy:
                 done = 0
                 for i in mb:
                     s = work[i]
-                    ids, mask, mm = self.encode(s["contents"], s["fatal_turn"])
+                    ids, mask, mm = self.encode(
+                        s["contents"], s["fatal_turn"], mask_last_turn=_should_mask_wrong_response(s)
+                    )
                     try:
                         lp = self.token_logp(ids, mask, mm)
                         lp_old = old[i].to(lp.device)
@@ -470,6 +486,7 @@ class Policy:
         torch.cuda.empty_cache()
         return {"train/seqs": len(idx), "train/skipped": skipped, "train/tokens": tokens,
                 "train/encode_bad": getattr(self, "enc_bad", 0),
+                "train/masked_wrong_resp": sum(1 for i in idx if _should_mask_wrong_response(work[i])),
                 "train/opt_steps": n_opt, "train/grad_norm": mean(gnorms), "train/grad_norm_max": max(gnorms or [0.0]),
                 "train/mean_logp": mean([float(old[i].mean()) for i in idx]),
                 "train/clip_frac": mean(clipfr), "train/approx_kl_bf16": mean(kl_approx),
@@ -627,7 +644,7 @@ def main() -> int:
         for g in kept.values():
             adv = R.advantages(
                 [r["reward"] for r in g],
-                [r["fatal"] or r["stop"] == "max_turns" for r in g],
+                [r["fatal"] for r in g],
                 args.estimator,
             )
             for r, a in zip(g, adv):

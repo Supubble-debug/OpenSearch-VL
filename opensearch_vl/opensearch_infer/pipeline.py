@@ -24,7 +24,7 @@ _HINT_MARKER = "[HINT - for this run only]"
 
 
 def _clean_question(prompt_text: str) -> str:
-    """Strip privileged reference and per-run hint suffixes for v3.1 summarisation."""
+    """Strip privileged reference and per-run hint suffixes for v3.1/v4 summarisation."""
     return (
         (prompt_text or "")
         .split(_PRIVILEGED_MARKER)[0]
