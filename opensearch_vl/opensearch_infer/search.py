@@ -206,8 +206,47 @@ Rules:
 Summary:"""
 
 
+V3_80W_PROMPT = """Summarise the webpage below into dense, strictly neutral factual notes.
+
+Search Query: {query}
+Attribute/Unit Hint (from an unseen image question — DO NOT answer it or guess image identity): {q}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Neutral facts ONLY: State ONLY facts explicitly written on this page. NEVER draw conclusions or rankings (do NOT decide which item is "highest", "closest", "farthest", or "the answer"), NEVER guess who or what "this person / animal / building / object" in the hint refers to, and NEVER add disclaimers about missing info (do NOT write "the page does not mention/confirm..." or "cannot answer...").
+2. Preserve exact specifics: Keep exact proper nouns, model/SKU numbers, quantities with exact units, and exact dates relevant to the Search Query or the attributes/units in the hint.
+   - Taxa: write the complete taxonomic lineage inline (Kingdom > ... > Species, including ALL unranked clades, superfamilies, subfamilies) PLUS any listed taxonomic synonyms, basionyms, or former genera.
+   - Lists (occupants, tenants, products, buildings/wings, people, works): list ALL specific named entities compactly instead of replacing them with generic words ("various museums") or partial examples.
+3. Strict length: 2-4 dense sentences, 45-75 words (HARD LIMIT: <= 80 words). Start directly with the subject and facts—no meta-prefaces ("This webpage...", "Based on..."), no bullet lists, no repetition.
+4. Only if the entire page is completely unrelated to the Search Query, write one short sentence (< 20 words) stating the page's actual topic.
+
+Factual notes:"""
+
+
+V4_NOQ_PROMPT = """Write a concise, query-focused factual summary of the webpage below for a research agent.
+
+Search Query: {query}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Focused lead + attribute retention (page-scoped facts only): Lead with facts explicitly written on this page that address the Search Query, and keep other facts on this page matching explicit attributes, targets, or constraints in the Search Query. Omit unrelated background filler. State ONLY facts explicitly on this page—NEVER guess what the unseen image depicts, NEVER make global or cross-page conclusions ("this is the highest/only/correct answer"), and NEVER write meta-prefaces ("This webpage...") or missing-info disclaimers ("the page does not mention/state/confirm...").
+2. Preserve exact specifics with explicit pairing: Keep exact proper nouns, model/SKU numbers (including closely related side-by-side variants), quantities with exact units, exact dates, and historical names or aliases—never use vague placeholders ("various museums", "several models"). Whenever reporting 2+ parallel models, years, or entities, bind each attribute explicitly inline with "Entity/Year: Fact; Entity/Year: Fact" (e.g., "North Wing: 42 m; South Wing: 35 m" or "1976: National Historical Landmark; 2001: National Cultural Treasure").
+3. Handle taxonomy and lists selectively (NO flat walls of text):
+   - Taxonomy (ONLY when the Search Query asks about taxonomy/classification): Name the immediate parent rank first, followed by a compact bottom-up local lineage of 4-5 ranks above the entity (Species -> Genus -> Subfamily/Family -> Superfamily/Order) plus any listed synonym or former genus. Omit distant top-level/unranked clades (Eukaryota, Kingdom, Phylum, etc.) unless explicitly highlighted or queried.
+   - Lists: First filter to items matching the Search Query using the inline "Item: distinguishing detail" format. List all matching items compactly if <= 6; for long unfiltered directories (> 6 items), output only the top 6 most relevant items and end with "(+more on page)".
+4. Adaptive compact length (NO padding): Be as concise as possible—use 1-3 sentences for straightforward pages, and up to 4 sentences (<= 80 words) ONLY when multiple directly relevant specifics must be retained. No multi-line bullet lists or repetition. If the page is unrelated OR mentions the entity with only background filler (no facts matching the Search Query's target), write one short sentence (< 20 words) stating the page's actual topic (preserving any useful entity alias).
+
+Summary:"""
+
+
 def set_current_question(question: str) -> None:
-    """Store the active case's cleaned question in thread-local storage (used by v3.1/v4)."""
+    """Store the active case's cleaned question in thread-local storage (used by v3, v3.1, and v4)."""
     _QUESTION_TLS.question = (question or "").strip()
 
 
@@ -248,6 +287,11 @@ def _summary_payload_v3(prompt: str) -> Dict[str, object]:
         "top_k": 20,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+
+
+def _summary_payload_v3_80w(prompt: str) -> Dict[str, object]:
+    """Use the v3 sampling settings with a 280-token cap."""
+    return _summary_payload_v3(prompt)
 
 
 def _summary_payload_v4(prompt: str) -> Dict[str, object]:
@@ -320,7 +364,35 @@ def _summarize_v4(
         title=title or "",
         content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
     )
-    payload = _summary_payload_v4(prompt)
+    return _summarize_compact(_summary_payload_v4(prompt), "v4")
+
+
+def _summarize_v3_80w(
+    content: str, query: str, title: str, question: str
+) -> Tuple[str, bool]:
+    """Use the original 80-word instructions with a larger token cap."""
+    prompt = V3_80W_PROMPT.format(
+        q=question,
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    return _summarize_compact(_summary_payload_v3_80w(prompt), "v3")
+
+
+def _summarize_v4_noq(
+    content: str, query: str, title: str, question: str = ""
+) -> Tuple[str, bool]:
+    """Summarize using the search query as the only relevance hint."""
+    prompt = V4_NOQ_PROMPT.format(
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    return _summarize_compact(_summary_payload_v4(prompt), "v4_noq")
+
+
+def _summarize_compact(payload: Dict[str, object], version: str) -> Tuple[str, bool]:
     for attempt in range(3):
         try:
             response = requests.post(
@@ -347,7 +419,7 @@ def _summarize_v4(
             last_err = type(exc).__name__
         if attempt < 2:
             time.sleep(1.5 * (attempt + 1))
-    logger.warning("v4 summarization failed after 3 attempts: %s", last_err)
+    logger.warning("%s summarization failed after 3 attempts: %s", version, last_err)
     return "(Summary unavailable for this passage.)", False
 
 
@@ -355,8 +427,13 @@ def summarize_with_qwen(content: str, query: str, title: str) -> str:
     """Generate a short, query-focused summary for a single page."""
 
     ver = config.get_summary_version()
-    if ver == "v4":
-        summary, _ = _summarize_v4(
+    summarize = {
+        "v3": _summarize_v3_80w,
+        "v4": _summarize_v4,
+        "v4_noq": _summarize_v4_noq,
+    }.get(ver)
+    if summarize is not None:
+        summary, _ = summarize(
             content=content,
             query=query,
             title=title,
@@ -643,13 +720,21 @@ def _text_search_deepseek(query: str, top_k: int) -> str:
     """DeepSeek Search -> page text (search index, else Fetch) -> summaries."""
     top_k = max(1, min(int(top_k), 10))
     ver = config.get_summary_version()
-    if ver == "v4":
-        question = get_current_question()
-        k = tool_cache.key("text_search_v4", query.strip(), top_k, question)
+    versioned = {
+        "v3": ("text_search_v3_80w", _summarize_v3_80w),
+        "v4": ("text_search_v4", _summarize_v4),
+        "v4_noq": ("text_search_v4_noq", _summarize_v4_noq),
+    }.get(ver)
+    if versioned is not None:
+        namespace, summarize = versioned
+        question = get_current_question() if ver != "v4_noq" else ""
+        key_parts = (query.strip(), top_k)
+        if ver != "v4_noq":
+            key_parts += (question,)
         return tool_cache.cached(
-            "text_search_v4",
-            k,
-            lambda: _text_search_deepseek_with_question(query, top_k, question, _summarize_v4),
+            namespace,
+            tool_cache.key(namespace, *key_parts),
+            lambda: _text_search_deepseek_with_question(query, top_k, question, summarize),
         )
     if ver == "v3.1":
         question = get_current_question()
