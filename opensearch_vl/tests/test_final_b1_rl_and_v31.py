@@ -510,20 +510,25 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                     config.get_summary_version()
                 os.environ.pop("SUMMARY_VERSION", None)
 
-    def test_v3_80w_and_v4_noq_match_reference_prompts(self):
-        # Digests of Step 0b's PROMPT and Gate 0's without_question(V4_PROMPT).
+    def test_compact_summary_prompt_text_is_pinned(self):
+        # Digests of Step 0b's PROMPT and the v4-noQ prompt with the targeted taxonomy rule.
         self.assertEqual(
             hashlib.sha256(search.V3_80W_PROMPT.encode("utf-8")).hexdigest(),
             "41229432f08bffac2d829218ca6a6e2f26bfbd0f1dc99e1b4db0397966db2a8b",
         )
         self.assertEqual(
             hashlib.sha256(search.V4_NOQ_PROMPT.encode("utf-8")).hexdigest(),
-            "ef0b43faf27b06d55984710145bd5c73ba824405da239b4b5a132cbcf576abb2",
+            "9eeb4fb8253457cfa934fae34bf14ec11c09eb4fe97cc34bee9ca803eb164eb5",
         )
-        self.assertNotIn("Question Attribute Hint", search.V4_NOQ_PROMPT)
-        self.assertNotIn("{q}", search.V4_NOQ_PROMPT)
+        self.assertEqual(
+            hashlib.sha256(search.V5_PROMPT.encode("utf-8")).hexdigest(),
+            "af348b609827c7768fa4f64f8313b7a6962ea5c1f08fd5c932ebae46212ca5ec",
+        )
+        for prompt in (search.V4_NOQ_PROMPT, search.V5_PROMPT):
+            self.assertNotIn("Question Attribute Hint", prompt)
+            self.assertNotIn("{q}", prompt)
 
-    def test_v3_80w_and_v4_noq_fixed_payloads_and_cache_keys(self):
+    def test_compact_summary_fixed_payloads_and_cache_keys(self):
         query = "same query"
         a, b = "First question?", "Second question?"
         with tempfile.TemporaryDirectory() as tmpdir, \
@@ -537,6 +542,7 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
             for version, template, fixed, binds_question in (
                 ("v3", search.V3_80W_PROMPT, (280, 0.3, 0.95), True),
                 ("v4_noq", search.V4_NOQ_PROMPT, (256, 0.2, 0.8), False),
+                ("v5", search.V5_PROMPT, (256, 0.2, 0.8), False),
             ):
                 with self.subTest(version=version), mock.patch.dict(os.environ, {"SUMMARY_VERSION": version}):
                     before = len(self.state.summary_calls)
@@ -567,6 +573,7 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
                 (v3_ns, tool_cache.key(v3_ns, query, 1, a)),
                 (v3_ns, tool_cache.key(v3_ns, query, 1, b)),
                 (noq_ns, tool_cache.key(noq_ns, query, 1)),
+                ("text_search_v5", tool_cache.key("text_search_v5", query, 1)),
             })
 
     def test_v4_direct_summary_retries_and_returns_placeholder(self):
@@ -629,6 +636,9 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
 
     def test_v4_noq_raw_log_db_reuse_skips_deepseek_search(self):
         self._check_raw_log_db_reuse("v4_noq", search.V4_NOQ_PROMPT)
+
+    def test_v5_raw_log_db_reuse_skips_deepseek_search(self):
+        self._check_raw_log_db_reuse("v5", search.V5_PROMPT)
 
     def _check_raw_log_db_reuse(self, version, prompt):
         with tempfile.TemporaryDirectory() as tmpdir:

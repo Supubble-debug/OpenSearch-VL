@@ -238,9 +238,26 @@ Rules:
 1. Focused lead + attribute retention (page-scoped facts only): Lead with facts explicitly written on this page that address the Search Query, and keep other facts on this page matching explicit attributes, targets, or constraints in the Search Query. Omit unrelated background filler. State ONLY facts explicitly on this page—NEVER guess what the unseen image depicts, NEVER make global or cross-page conclusions ("this is the highest/only/correct answer"), and NEVER write meta-prefaces ("This webpage...") or missing-info disclaimers ("the page does not mention/state/confirm...").
 2. Preserve exact specifics with explicit pairing: Keep exact proper nouns, model/SKU numbers (including closely related side-by-side variants), quantities with exact units, exact dates, and historical names or aliases—never use vague placeholders ("various museums", "several models"). Whenever reporting 2+ parallel models, years, or entities, bind each attribute explicitly inline with "Entity/Year: Fact; Entity/Year: Fact" (e.g., "North Wing: 42 m; South Wing: 35 m" or "1976: National Historical Landmark; 2001: National Cultural Treasure").
 3. Handle taxonomy and lists selectively (NO flat walls of text):
-   - Taxonomy (ONLY when the Search Query asks about taxonomy/classification): Name the immediate parent rank first, followed by a compact bottom-up local lineage of 4-5 ranks above the entity (Species -> Genus -> Subfamily/Family -> Superfamily/Order) plus any listed synonym or former genus. Omit distant top-level/unranked clades (Eukaryota, Kingdom, Phylum, etc.) unless explicitly highlighted or queried.
+   - Taxonomy (ONLY when the Search Query asks about taxonomy/classification): If the Search Query asks for the immediate parent, give only the directly supported parent and its rank. If it requests specific ranks, lead with the requested facts as "Entity — Rank: Name" and omit other ranks. Do not substitute a broader rank for a missing one or infer a parent from the order of a list. Include a lineage, synonyms, or former genera only when explicitly requested.
    - Lists: First filter to items matching the Search Query using the inline "Item: distinguishing detail" format. List all matching items compactly if <= 6; for long unfiltered directories (> 6 items), output only the top 6 most relevant items and end with "(+more on page)".
 4. Adaptive compact length (NO padding): Be as concise as possible—use 1-3 sentences for straightforward pages, and up to 4 sentences (<= 80 words) ONLY when multiple directly relevant specifics must be retained. No multi-line bullet lists or repetition. If the page is unrelated OR mentions the entity with only background filler (no facts matching the Search Query's target), write one short sentence (< 20 words) stating the page's actual topic (preserving any useful entity alias).
+
+Summary:"""
+
+
+V5_PROMPT = """Write a concise, query-focused factual summary of the webpage below for a research agent.
+
+Search Query: {query}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Lead with the page-supported fact that directly matches the requested entity, relationship, or attribute. State the relationship in a sentence an agent can use on its own. Preserve scope words that change the answer, such as immediate, first, before, and up to. Use only facts stated on this page. Never guess what an unseen image depicts, make global or cross-page conclusions, or add a preface or a missing-information disclaimer.
+2. Keep each name, date, or number attached to what it describes, even when reporting only one fact. Preserve exact names, model numbers, dates, quantities, units, and qualifiers. If nearby facts could be confused, label the object and attribute separately (e.g. "Deck: 18 m wide; pier: 7 m high"). Keep a second scope or candidate only when it helps distinguish the requested fact and the page supports it.
+3. For classification, give the directly supported parent and its rank when the query asks for the immediate parent. For a query that names a particular rank, give that rank and keep a directly supported nearer rank only if the wording also asks for the immediate parent. Never substitute another rank or infer a parent from list order. Include a lineage or aliases only when requested. For ordered lists, preserve the applicable list or series and its stated order or dates. Keep neighboring items relevant to the requested relationship. For other lists, include matching items compactly, up to six, and append "(+more on page)" if more matching items remain.
+4. Use one to three sentences for straightforward pages, or up to four sentences (at most 80 words) if several directly useful facts require it. Skip filler, repetitions, and bullet lists. If no page fact addresses the Search Query, give one short sentence (under 20 words) on the page's actual topic and any useful entity alias.
 
 Summary:"""
 
@@ -391,6 +408,17 @@ def _summarize_v4_noq(
     )
     return _summarize_compact(_summary_payload_v4(prompt), "v4_noq")
 
+def _summarize_v5(
+    content: str, query: str, title: str, question: str = ""
+) -> Tuple[str, bool]:
+    """Retain explicit relationships and attribute scope without the original question."""
+    prompt = V5_PROMPT.format(
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    return _summarize_compact(_summary_payload_v4(prompt), "v5")
+
 
 def _summarize_compact(payload: Dict[str, object], version: str) -> Tuple[str, bool]:
     for attempt in range(3):
@@ -431,6 +459,7 @@ def summarize_with_qwen(content: str, query: str, title: str) -> str:
         "v3": _summarize_v3_80w,
         "v4": _summarize_v4,
         "v4_noq": _summarize_v4_noq,
+        "v5": _summarize_v5,
     }.get(ver)
     if summarize is not None:
         summary, _ = summarize(
@@ -724,12 +753,14 @@ def _text_search_deepseek(query: str, top_k: int) -> str:
         "v3": ("text_search_v3_80w", _summarize_v3_80w),
         "v4": ("text_search_v4", _summarize_v4),
         "v4_noq": ("text_search_v4_noq", _summarize_v4_noq),
+        "v5": ("text_search_v5", _summarize_v5),
     }.get(ver)
     if versioned is not None:
         namespace, summarize = versioned
-        question = get_current_question() if ver != "v4_noq" else ""
+        uses_question = ver not in {"v4_noq", "v5"}
+        question = get_current_question() if uses_question else ""
         key_parts = (query.strip(), top_k)
-        if ver != "v4_noq":
+        if uses_question:
             key_parts += (question,)
         return tool_cache.cached(
             namespace,
