@@ -60,7 +60,10 @@ JUDGE_PROMPT_STRICT = (
     "[Correct Answer]\n{correct_answer}\n\n"
     "[Agent Final Answer]\n{response}\n\n"
     "Decide whether the agent's final answer is correct.\n"
-    "1. Identify the answer the agent commits to. Paraphrases, translations, aliases and extra correct detail are fine.\n"
+    "1. Identify the answer the agent commits to. Paraphrases, translations, aliases, alternative official names and "
+    "extra correct detail are fine, and so is a more specific answer that is consistent with the correct one. "
+    "An answer at a coarser level than the correct one (a category instead of the named item, a family instead of "
+    "a genus, a century instead of a year) is wrong.\n"
     "2. Answer \"no\" if the agent offers several different candidate answers without committing to the correct one, "
     "hedges between alternatives, refuses or says it cannot determine the answer, or states anything that contradicts "
     "the correct answer for the asked item.\n"
@@ -395,7 +398,7 @@ if __name__ == "__main__":
     parser.add_argument("--traj_dir", type=str, required=True,
                         help="Directory containing trajectory JSON files")
     parser.add_argument("--benchmark", type=str, required=True,
-                        choices=["hle", "bc_vl", "vdr"],
+                        # any name: only "hle" changes answer handling; the name labels the report file
                         help="Benchmark type: hle, bc_vl, or vdr")
     parser.add_argument("--max_workers", type=int, default=20,
                         help="Number of parallel workers")

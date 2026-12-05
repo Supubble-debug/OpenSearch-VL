@@ -23,9 +23,11 @@ import json
 import logging
 import os
 import re
+import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
 from PIL import Image
@@ -162,6 +164,114 @@ def layout_parsing(
 # Summarisation backbone
 # ---------------------------------------------------------------------------
 
+_QUESTION_TLS = threading.local()
+
+V3_100W_PROMPT = """Summarise the webpage below into dense, strictly neutral factual notes.
+
+Search Query: {query}
+Attribute/Unit Hint (from an unseen image question — DO NOT answer it or guess image identity): {q}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Neutral facts ONLY: State ONLY facts explicitly written on this page. NEVER draw conclusions or rankings (do NOT decide which item is "highest", "closest", "farthest", or "the answer"), NEVER guess who or what "this person / animal / building / object" in the hint refers to, and NEVER add disclaimers about missing info (do NOT write "the page does not mention/confirm..." or "cannot answer...").
+2. Preserve exact specifics: Keep exact proper nouns, model/SKU numbers, quantities with exact units (including any side-by-side variant/model numbers mentioned), exact dates, and historical names or aliases relevant to the Search Query or the attributes/units in the hint.
+   - Taxa: write the complete taxonomic lineage inline (Kingdom > ... > Species, including ALL unranked clades, superfamilies, subfamilies) PLUS any listed taxonomic synonyms, basionyms, or former genera.
+   - Lists (occupants, tenants, products, buildings/wings, people, works, variants): list ALL specific named entities compactly instead of replacing them with generic words ("various museums") or partial examples.
+3. Strict length: 3-5 dense sentences, 60-100 words (HARD LIMIT: <= 105 words). Start directly with the subject and facts—no meta-prefaces ("This webpage...", "Based on..."), no bullet lists, no repetition.
+4. Only if the entire page is completely unrelated to the Search Query, write one short sentence (< 20 words) stating the page's actual topic.
+
+Factual notes:"""
+
+
+V4_PROMPT = """Write a concise, query-focused factual summary of the webpage below for a research agent.
+
+Search Query: {query}
+Question Attribute Hint (from an unseen image question — use ONLY to retain matching attributes, units, years, or follow-up clues even if omitted from the Search Query; NEVER answer it directly or guess what the image shows): {q}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Focused lead + attribute retention (page-scoped facts only): Lead with facts explicitly written on this page that address the Search Query, and ALSO keep any facts on this page matching explicit attributes, targets, or constraints in the Question Attribute Hint (e.g., wing heights, years, units, visual traits) even if the Search Query only named the entity. Omit unrelated background filler. State ONLY facts explicitly on this page—NEVER guess what the unseen image depicts, NEVER make global or cross-page conclusions ("this is the highest/only/correct answer"), and NEVER write meta-prefaces ("This webpage...") or missing-info disclaimers ("the page does not mention/state/confirm...").
+2. Preserve exact specifics with explicit pairing: Keep exact proper nouns, model/SKU numbers (including closely related side-by-side variants), quantities with exact units, exact dates, and historical names or aliases—never use vague placeholders ("various museums", "several models"). Whenever reporting 2+ parallel models, years, or entities, bind each attribute explicitly inline with "Entity/Year: Fact; Entity/Year: Fact" (e.g., "North Wing: 42 m; South Wing: 35 m" or "1976: National Historical Landmark; 2001: National Cultural Treasure").
+3. Handle taxonomy and lists selectively (NO flat walls of text):
+   - Taxonomy (ONLY when the Search Query or Question Attribute Hint asks about taxonomy/classification): Name the immediate parent rank first, followed by a compact bottom-up local lineage of 4-5 ranks above the entity (Species -> Genus -> Subfamily/Family -> Superfamily/Order) plus any listed synonym or former genus. Omit distant top-level/unranked clades (Eukaryota, Kingdom, Phylum, etc.) unless explicitly highlighted or queried.
+   - Lists: First filter to items matching the Search Query or explicit Question constraints using the inline "Item: distinguishing detail" format. List all matching items compactly if <= 6; for long unfiltered directories (> 6 items), output only the top 6 most relevant items and end with "(+more on page)".
+4. Adaptive compact length (NO padding): Be as concise as possible—use 1-3 sentences for straightforward pages, and up to 4 sentences (<= 80 words) ONLY when multiple directly relevant specifics must be retained. No multi-line bullet lists or repetition. If the page is unrelated OR mentions the entity with only background filler (no facts matching either the Search Query's target or the Question Attribute Hint), write one short sentence (< 20 words) stating the page's actual topic (preserving any useful entity alias).
+
+Summary:"""
+
+
+V3_80W_PROMPT = """Summarise the webpage below into dense, strictly neutral factual notes.
+
+Search Query: {query}
+Attribute/Unit Hint (from an unseen image question — DO NOT answer it or guess image identity): {q}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Neutral facts ONLY: State ONLY facts explicitly written on this page. NEVER draw conclusions or rankings (do NOT decide which item is "highest", "closest", "farthest", or "the answer"), NEVER guess who or what "this person / animal / building / object" in the hint refers to, and NEVER add disclaimers about missing info (do NOT write "the page does not mention/confirm..." or "cannot answer...").
+2. Preserve exact specifics: Keep exact proper nouns, model/SKU numbers, quantities with exact units, and exact dates relevant to the Search Query or the attributes/units in the hint.
+   - Taxa: write the complete taxonomic lineage inline (Kingdom > ... > Species, including ALL unranked clades, superfamilies, subfamilies) PLUS any listed taxonomic synonyms, basionyms, or former genera.
+   - Lists (occupants, tenants, products, buildings/wings, people, works): list ALL specific named entities compactly instead of replacing them with generic words ("various museums") or partial examples.
+3. Strict length: 2-4 dense sentences, 45-75 words (HARD LIMIT: <= 80 words). Start directly with the subject and facts—no meta-prefaces ("This webpage...", "Based on..."), no bullet lists, no repetition.
+4. Only if the entire page is completely unrelated to the Search Query, write one short sentence (< 20 words) stating the page's actual topic.
+
+Factual notes:"""
+
+
+V4_NOQ_PROMPT = """Write a concise, query-focused factual summary of the webpage below for a research agent.
+
+Search Query: {query}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Focused lead + attribute retention (page-scoped facts only): Lead with facts explicitly written on this page that address the Search Query, and keep other facts on this page matching explicit attributes, targets, or constraints in the Search Query. Omit unrelated background filler. State ONLY facts explicitly on this page—NEVER guess what the unseen image depicts, NEVER make global or cross-page conclusions ("this is the highest/only/correct answer"), and NEVER write meta-prefaces ("This webpage...") or missing-info disclaimers ("the page does not mention/state/confirm...").
+2. Preserve exact specifics with explicit pairing: Keep exact proper nouns, model/SKU numbers (including closely related side-by-side variants), quantities with exact units, exact dates, and historical names or aliases—never use vague placeholders ("various museums", "several models"). Whenever reporting 2+ parallel models, years, or entities, bind each attribute explicitly inline with "Entity/Year: Fact; Entity/Year: Fact" (e.g., "North Wing: 42 m; South Wing: 35 m" or "1976: National Historical Landmark; 2001: National Cultural Treasure").
+3. Handle taxonomy and lists selectively (NO flat walls of text):
+   - Taxonomy (ONLY when the Search Query asks about taxonomy/classification): If the Search Query asks for the immediate parent, give only the directly supported parent and its rank. If it requests specific ranks, lead with the requested facts as "Entity — Rank: Name" and omit other ranks. Do not substitute a broader rank for a missing one or infer a parent from the order of a list. Include a lineage, synonyms, or former genera only when explicitly requested.
+   - Lists: First filter to items matching the Search Query using the inline "Item: distinguishing detail" format. List all matching items compactly if <= 6; for long unfiltered directories (> 6 items), output only the top 6 most relevant items and end with "(+more on page)".
+4. Adaptive compact length (NO padding): Be as concise as possible—use 1-3 sentences for straightforward pages, and up to 4 sentences (<= 80 words) ONLY when multiple directly relevant specifics must be retained. No multi-line bullet lists or repetition. If the page is unrelated OR mentions the entity with only background filler (no facts matching the Search Query's target), write one short sentence (< 20 words) stating the page's actual topic (preserving any useful entity alias).
+
+Summary:"""
+
+
+V5_PROMPT = """Write a concise, query-focused factual summary of the webpage below for a research agent.
+
+Search Query: {query}
+Webpage Title: {title}
+
+Webpage Content:
+{content}
+
+Rules:
+1. Lead with the most relevant fact stated on this page. Write the relationship clearly when the page states it. Keep comparisons, limits, and ordinal terms only when the page states them. Preserve the values, dates, and stated sequence that let the reader compare items. Never guess what an unseen image depicts, make global or cross-page conclusions, or add a preface or a missing-information disclaimer.
+2. Preserve exact names, model numbers, dates, quantities, and units. Keep the corresponding facts for closely related variants or predecessors listed alongside the queried item, even if the Search Query names only one. When two or more nearby facts could be confused, explicitly pair each name, date, or value with its object, attribute, or scope.
+3. For taxonomy queries, keep four or five nearby ranks when available, including relevant local clades and superfamilies. Use only the ranks shown on the page. Keep listed synonyms and former names with their labels. Write this as one inline line of at most 25 words. Leave the choice of rank to the reader.
+   For ordered lists, preserve the applicable list or series and its stated order or dates. Keep neighboring items relevant to the requested relationship. For other lists, include matching items compactly, up to six, and append "(+more on page)" if more matching items remain.
+4. If the page contains facts relevant to the Search Query, use 2–4 sentences (at most 80 words). Skip filler, repetitions, and bullet lists. If no page fact addresses the Search Query, give one short sentence (under 20 words) on the page's actual topic and any useful entity alias.
+
+Summary:"""
+
+
+def set_current_question(question: str) -> None:
+    """Store the active case's cleaned question in thread-local storage (used by v3, v3.1, and v4)."""
+    _QUESTION_TLS.question = (question or "").strip()
+
+
+def get_current_question() -> str:
+    """Return the active case's cleaned question for the current thread."""
+    return getattr(_QUESTION_TLS, "question", "")
+
 
 def _summary_payload(prompt: str) -> Dict[str, object]:
     payload: Dict[str, object] = {
@@ -184,6 +294,37 @@ def _summary_payload(prompt: str) -> Dict[str, object]:
     return payload
 
 
+def _summary_payload_v3(prompt: str) -> Dict[str, object]:
+    """Fixed v3.1 summariser payload (immune to external SUMMARY_EXTRA_BODY_JSON)."""
+    return {
+        "model": config.QWEN_MODEL_NAME,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 280,
+        "temperature": 0.3,
+        "top_p": 0.95,
+        "top_k": 20,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def _summary_payload_v3_80w(prompt: str) -> Dict[str, object]:
+    """Use the v3 sampling settings with a 280-token cap."""
+    return _summary_payload_v3(prompt)
+
+
+def _summary_payload_v4(prompt: str) -> Dict[str, object]:
+    """Fixed v4 summariser payload."""
+    return {
+        "model": config.QWEN_MODEL_NAME,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 256,
+        "temperature": 0.2,
+        "top_p": 0.8,
+        "top_k": 20,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
 def _summary_headers() -> Dict[str, str]:
     headers = {"Content-Type": "application/json"}
     if config.QWEN_API_KEY:
@@ -191,8 +332,152 @@ def _summary_headers() -> Dict[str, str]:
     return headers
 
 
+def _summarize_v3(
+    content: str, query: str, title: str, question: str
+) -> Tuple[str, bool]:
+    """Generate a v3.1 neutral compact factual summary for a single page."""
+    prompt = V3_100W_PROMPT.format(
+        q=question,
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    payload = _summary_payload_v3(prompt)
+    last_err: Optional[str] = None
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                f"{config.QWEN_API_BASE.rstrip('/')}/chat/completions",
+                headers=_summary_headers(),
+                json=payload,
+                timeout=90,
+            )
+            _raise_if_fatal("summariser", response.status_code)
+            if response.status_code == 200:
+                choices = response.json().get("choices", [])
+                if choices:
+                    summary = (
+                        choices[0].get("message", {}).get("content") or ""
+                    ).strip()
+                    if summary:
+                        return summary, True
+            last_err = f"HTTP {response.status_code}: {response.text[:160]}"
+        except FatalServiceError:
+            raise
+        except Exception as exc:
+            last_err = str(exc)
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    logger.warning("v3.1 summarization failed after 3 attempts: %s", last_err)
+    return content[:500] + ("..." if len(content) > 500 else ""), False
+
+
+def _summarize_v4(
+    content: str, query: str, title: str, question: str
+) -> Tuple[str, bool]:
+    """Generate a query-focused summary that retains facts relevant to the question."""
+    prompt = V4_PROMPT.format(
+        q=question,
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    return _summarize_compact(_summary_payload_v4(prompt), "v4")
+
+
+def _summarize_v3_80w(
+    content: str, query: str, title: str, question: str
+) -> Tuple[str, bool]:
+    """Use the original 80-word instructions with a larger token cap."""
+    prompt = V3_80W_PROMPT.format(
+        q=question,
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    return _summarize_compact(_summary_payload_v3_80w(prompt), "v3")
+
+
+def _summarize_v4_noq(
+    content: str, query: str, title: str, question: str = ""
+) -> Tuple[str, bool]:
+    """Summarize using the search query as the only relevance hint."""
+    prompt = V4_NOQ_PROMPT.format(
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    return _summarize_compact(_summary_payload_v4(prompt), "v4_noq")
+
+def _summarize_v5(
+    content: str, query: str, title: str, question: str = ""
+) -> Tuple[str, bool]:
+    """Retain explicit relationships and attribute scope without the original question."""
+    prompt = V5_PROMPT.format(
+        query=query,
+        title=title or "",
+        content=content[: config.SUMMARY_CONTENT_MAX_CHARS],
+    )
+    return _summarize_compact(_summary_payload_v4(prompt), "v5")
+
+
+def _summarize_compact(payload: Dict[str, object], version: str) -> Tuple[str, bool]:
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                f"{config.QWEN_API_BASE.rstrip('/')}/chat/completions",
+                headers=_summary_headers(),
+                json=payload,
+                timeout=90,
+            )
+            _raise_if_fatal("summariser", response.status_code)
+            if response.status_code == 200:
+                choices = response.json().get("choices", [])
+                if choices:
+                    summary = (
+                        choices[0].get("message", {}).get("content") or ""
+                    ).strip()
+                    if summary:
+                        return summary, True
+                last_err = "empty summary"
+            else:
+                last_err = f"HTTP {response.status_code}"
+        except FatalServiceError:
+            raise
+        except Exception as exc:
+            last_err = type(exc).__name__
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    logger.warning("%s summarization failed after 3 attempts: %s", version, last_err)
+    return "(Summary unavailable for this passage.)", False
+
+
 def summarize_with_qwen(content: str, query: str, title: str) -> str:
     """Generate a short, query-focused summary for a single page."""
+
+    ver = config.get_summary_version()
+    summarize = {
+        "v3": _summarize_v3_80w,
+        "v4": _summarize_v4,
+        "v4_noq": _summarize_v4_noq,
+        "v5": _summarize_v5,
+    }.get(ver)
+    if summarize is not None:
+        summary, _ = summarize(
+            content=content,
+            query=query,
+            title=title,
+            question=get_current_question(),
+        )
+        return summary
+    if ver == "v3.1":
+        summary, _ = _summarize_v3(
+            content=content,
+            query=query,
+            title=title,
+            question=get_current_question(),
+        )
+        return summary
 
     prompt = (
         f"Based on the following webpage content, provide a concise summary "
@@ -438,11 +723,141 @@ def _deepseek_fetch(url: str) -> str:
     return (response.json().get("content") or "").strip()
 
 
+def _lookup_saved_raw(query: str, top_k: int) -> Optional[List[dict]]:
+    path = os.environ.get("RAW_LOG_DB")
+    if not path or not os.path.exists(path):
+        return None
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = sqlite3.connect(path, timeout=30)
+        row = con.execute(
+            "SELECT v FROM raw WHERE q=? AND top_k=? LIMIT 1",
+            (query.strip(), int(top_k)),
+        ).fetchone()
+        if row:
+            pages = json.loads(row[0])
+            if isinstance(pages, list) and pages:
+                return pages
+    except Exception:
+        pass
+    finally:
+        if con is not None:
+            con.close()
+    return None
+
+
 def _text_search_deepseek(query: str, top_k: int) -> str:
     """DeepSeek Search -> page text (search index, else Fetch) -> summaries."""
     top_k = max(1, min(int(top_k), 10))
+    ver = config.get_summary_version()
+    versioned = {
+        "v3": ("text_search_v3_80w", _summarize_v3_80w),
+        "v4": ("text_search_v4", _summarize_v4),
+        "v4_noq": ("text_search_v4_noq", _summarize_v4_noq),
+        "v5": ("text_search_v5", _summarize_v5),
+    }.get(ver)
+    if versioned is not None:
+        namespace, summarize = versioned
+        uses_question = ver not in {"v4_noq", "v5"}
+        question = get_current_question() if uses_question else ""
+        key_parts = (query.strip(), top_k)
+        if uses_question:
+            key_parts += (question,)
+        return tool_cache.cached(
+            namespace,
+            tool_cache.key(namespace, *key_parts),
+            lambda: _text_search_deepseek_with_question(query, top_k, question, summarize),
+        )
+    if ver == "v3.1":
+        question = get_current_question()
+        k = tool_cache.key("text_search_v3_100w", query.strip(), top_k, question)
+        return tool_cache.cached(
+            "text_search_v3_100w",
+            k,
+            lambda: _text_search_deepseek_v3_uncached(query, top_k, question),
+        )
     k = tool_cache.key("text_search", query.strip(), top_k, config.QWEN_MODEL_NAME)
     return tool_cache.cached("text_search", k, lambda: _text_search_deepseek_uncached(query, top_k))
+
+
+def _text_search_deepseek_v3_uncached(query: str, top_k: int, question: str) -> str:
+    return _text_search_deepseek_with_question(query, top_k, question, _summarize_v3)
+
+
+def _text_search_deepseek_with_question(
+    query: str,
+    top_k: int,
+    question: str,
+    summarize: Callable[..., Tuple[str, bool]],
+) -> str:
+    saved = _lookup_saved_raw(query, top_k)
+    from_saved = saved is not None
+    if from_saved:
+        results = saved[:top_k]
+    else:
+        payload = {
+            "query": query.strip()[:_DEEPSEEK_QUERY_MAX_CHARS],
+            "count": top_k,
+            "need_content": True,
+        }
+        try:
+            response = _post_with_retries(
+                f"{config.DEEPSEEK_API_BASE}/v1/tools/search", _deepseek_headers(), payload
+            )
+        except requests.RequestException as exc:
+            return f"Tool execution error:\nText search failed: {exc}"
+        if response is not None:
+            _raise_if_fatal("DeepSeek Search", response.status_code)
+        if response is None or response.status_code != 200:
+            code = None if response is None else response.status_code
+            return f"Tool execution error:\nText search failed: HTTP {code}"
+        results = (response.json().get("results") or [])[:top_k]
+        if not results:
+            return "Tool execution result:\nNo relevant web pages found for the query."
+
+    def one(item: dict) -> Tuple[str, str, bool]:
+        url, title = item.get("url", ""), item.get("title", "")
+        content = (item.get("content") or "").strip()
+        if not content and url and not from_saved:
+            content = _deepseek_fetch(url)
+        if not content:
+            content = item.get("summary") or item.get("snippet") or ""
+        s, ok = summarize(
+            content=content, query=query, title=title, question=question
+        )
+        return content, s, ok
+
+    with ThreadPoolExecutor(max_workers=len(results)) as pool:
+        triples = list(pool.map(one, results))
+    summaries = [s for _, s, _ in triples]
+    ok_count = sum(1 for _, _, ok in triples if ok)
+    if ok_count == 0:
+        return "Tool execution error:\nLocal 27B summariser failed for all passages."
+
+    if not from_saved:
+        tool_cache.log_raw(
+            query.strip(),
+            top_k,
+            [
+                {
+                    "url": it.get("url", ""),
+                    "title": it.get("title", ""),
+                    "content": c[:15000],
+                    "summary": s,
+                }
+                for it, (c, s, _) in zip(results, triples)
+            ],
+        )
+
+    out = "Tool execution result:\n\n"
+    for idx, (item, summary) in enumerate(zip(results, summaries), start=1):
+        out += (
+            f"\n{'=' * 60}[Passage {idx}]\n"
+            f"Title: {item.get('title', '')}\n"
+            f"URL: {item.get('url', '')}\n"
+            f"Summary:\n{summary}\n"
+        )
+    return out
 
 
 def _text_search_deepseek_uncached(query: str, top_k: int) -> str:
@@ -473,10 +888,14 @@ def _text_search_deepseek_uncached(query: str, top_k: int) -> str:
             content = _deepseek_fetch(url)
         if not content:
             content = item.get("summary") or item.get("snippet") or ""
-        return summarize_with_qwen(content=content, query=query, title=title)
+        return content, summarize_with_qwen(content=content, query=query, title=title)
 
     with ThreadPoolExecutor(max_workers=len(results)) as pool:
-        summaries = list(pool.map(one, results))
+        pairs = list(pool.map(one, results))
+    summaries = [s for _, s in pairs]
+    tool_cache.log_raw(query.strip(), top_k, [
+        {"url": it.get("url", ""), "title": it.get("title", ""), "content": c[:15000], "summary": s}
+        for it, (c, s) in zip(results, pairs)])
 
     out = "Tool execution result:\n\n"
     for idx, (item, summary) in enumerate(zip(results, summaries), start=1):

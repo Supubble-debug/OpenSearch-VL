@@ -84,6 +84,19 @@ _summary_extra = os.environ.get("SUMMARY_EXTRA_BODY_JSON")
 SUMMARY_EXTRA_BODY: Optional[Dict[str, object]] = (
     json.loads(_summary_extra) if _summary_extra else None
 )
+VALID_SUMMARY_VERSIONS = frozenset({"v1", "v3", "v3.1", "v4", "v4_noq", "v5"})
+SUMMARY_VERSION: str = os.environ.get("SUMMARY_VERSION", "v1").strip().lower() or "v1"
+
+
+def get_summary_version() -> str:
+    """Return the configured text-search summariser version."""
+    val = os.environ.get("SUMMARY_VERSION")
+    ver = (val if val is not None and val.strip() else SUMMARY_VERSION).strip().lower() or "v1"
+    if ver not in VALID_SUMMARY_VERSIONS:
+        raise ValueError(
+            f"Unsupported SUMMARY_VERSION={ver!r}; expected one of {sorted(VALID_SUMMARY_VERSIONS)}"
+        )
+    return ver
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +281,15 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         family="claude",
         display_name="Claude Opus 4.5",
         default_checkpoint="",
+        supports_multi_gpu=False,
+    ),
+    # Teacher for SFT data: any OpenAI-compatible vision chat API (default: official DeepSeek).
+    # Env: TEACHER_API_BASE (default DEEPSEEK_API_BASE), TEACHER_API_KEY (default DEEPSEEK_API_KEY),
+    # TEACHER_MODEL (default deepseek-flash), TEACHER_THINKING=1 to enable thinking.
+    "deepseek-teacher": ModelSpec(
+        name="deepseek-teacher",
+        family="openai_compat",
+        display_name="DeepSeek teacher (OpenAI-compatible API)",
         supports_multi_gpu=False,
     ),
     "minimax-m3.1-flash": ModelSpec(

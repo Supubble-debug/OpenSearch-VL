@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import base64
 import io
 import logging
@@ -37,7 +38,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image
 
-from . import auth, config, messages
+from . import auth, config, image_io, messages
 from .config import ModelSpec
 
 
@@ -800,6 +801,13 @@ class Qwen35SFTRunner(BaseRunner):
         with open(SFT_PROMPT_PATH, encoding="utf-8") as fh:
             prompt = json.load(fh)
         self._system = prompt["system"]
+        # Opt-in diagnosis switch (2026-11-20, crop-then-search test): append extra rules to the student's system
+        # text. Off unless STUDENT_EXTRA_RULES_FILE is set, so training/eval prompts are unchanged by default.
+        extra = os.environ.get("STUDENT_EXTRA_RULES_FILE")
+        if extra:
+            with open(extra, encoding="utf-8") as fh:
+                self._system = self._system.rstrip() + "\n\n" + fh.read().strip() + "\n"
+            logger.warning("student system prompt extended from %s", extra)
         self._tools = json.dumps(prompt["tools"], ensure_ascii=False)
 
     def load(self) -> None:
@@ -967,6 +975,8 @@ class Qwen35VLLMRunner(Qwen35SFTRunner):
         self.url = (url or os.environ.get("VLLM_TOKEN_URL") or "http://127.0.0.1:8001").rstrip("/")
         self.top_p = float(os.environ.get("SAMPLING_TOP_P", "1.0"))
         self.top_k = int(os.environ.get("SAMPLING_TOP_K", "-1"))
+        # RL: path of the current policy LoRA (server started with --enable-lora); None = base.
+        self.lora_path: Optional[str] = os.environ.get("VLLM_LORA_PATH") or None
 
     @property
     def display_name(self) -> str:
@@ -995,7 +1005,8 @@ class Qwen35VLLMRunner(Qwen35SFTRunner):
             image_min_pixels=self._processor.image_min_pixels,
         )["images"]
 
-    def generate_raw(self, prompt_ids: List[int], images: List[Any], cfg: InferenceConfig) -> Dict[str, Any]:
+    def generate_raw(self, prompt_ids: List[int], images: List[Any], cfg: InferenceConfig,
+                     logprobs: bool = False) -> Dict[str, Any]:
         import requests
 
         encoded = []
@@ -1012,6 +1023,10 @@ class Qwen35VLLMRunner(Qwen35SFTRunner):
             "top_k": self.top_k if cfg.temperature > 0 else -1,
             "stop_token_ids": self._eos_ids,
         }
+        if self.lora_path:
+            body["lora_path"] = self.lora_path
+        if logprobs:  # parity test / diagnostics: the server's own per-token log-probs
+            body["logprobs"] = True
         last: Optional[Exception] = None
         for attempt in range(4):
             try:
@@ -1027,6 +1042,148 @@ class Qwen35VLLMRunner(Qwen35SFTRunner):
         out = self.generate_raw(prompt_ids, images, cfg)
         finish = "STOP" if out.get("finish_reason") == "stop" else "MAX_TOKENS"
         return out["text"], len(out.get("token_ids") or []), finish
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible API (teacher trajectories, e.g. official DeepSeek)
+# ---------------------------------------------------------------------------
+
+
+def _to_data_uri(url_or_b64: str, mime: str = "") -> str:
+    if url_or_b64.startswith(("data:", "http://", "https://")):
+        return url_or_b64
+    if os.path.exists(url_or_b64):
+        with open(url_or_b64, "rb") as fh:
+            url_or_b64 = image_io.image_to_base64(fh.read()) or ""
+    mime = mime or image_io.detect_image_format(url_or_b64) or "image/jpeg"
+    return f"data:{mime};base64,{url_or_b64}"
+
+
+TEACHER_RULES = """
+
+### MANDATORY RULES FOR THIS RUN (these trajectories are demonstrations for a smaller agent)
+1. Do NOT answer from memory or from a guess. Your final answer must be supported by text that appears in a
+   tool output of this conversation. If no tool output supports an answer yet, keep investigating.
+2. If you are not certain what the key entity in the image is (place, artwork, person, product, species,
+   logo, event), you MUST first use image_search on the image, or crop the relevant region and image_search
+   the crop. If the image contains readable text (signs, labels, plates, captions), read it with crop or
+   layout_parsing and use it.
+3. Check image_search results against visible details of the image. If they do not match, do not accept
+   them: crop a different region and search again, or search text you read from the image.
+4. If a text_search does not return the needed fact, change the query substantially (aliases, official
+   names, the other candidate entity, a different hop, a date or place qualifier). Never repeat a
+   near-identical query.
+5. For multi-hop questions, confirm each intermediate entity with a tool output before moving to the next hop.
+6. Before giving the final answer, re-read the question and answer exactly what is asked, at the requested
+   granularity and format (e.g. city vs country, exact name vs category, YYYY-MM-DD).
+"""
+
+
+class OpenAICompatRunner(BaseRunner):
+    """Chat Completions API with image parts; text-format tool calls as for the student."""
+
+    def __init__(self, spec: ModelSpec) -> None:
+        super().__init__(spec)
+        self.base = (os.environ.get("TEACHER_API_BASE") or os.environ.get("DEEPSEEK_API_BASE")
+                     or "https://api.deepseek.com").rstrip("/")
+        self.key = os.environ.get("TEACHER_API_KEY") or os.environ.get("DEEPSEEK_API_KEY", "")
+        self.model = os.environ.get("TEACHER_MODEL", "deepseek-flash")
+        self.thinking = os.environ.get("TEACHER_THINKING", "0") == "1"
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.model}{' (thinking)' if self.thinking else ''}"
+
+    @staticmethod
+    def to_messages(contents: Iterable[Dict[str, Any]], system: Optional[str]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = [{"role": "system", "content": system}] if system else []
+        for item in contents:
+            role = "assistant" if item.get("role") == "model" else "user"
+            blocks: List[Dict[str, Any]] = []
+            for part in item.get("parts", []) or []:
+                if "image_url" in part:
+                    v = part["image_url"]
+                    url = v.get("url", "") if isinstance(v, dict) else str(v)
+                    if url:
+                        blocks.append({"type": "image_url", "image_url": {"url": _to_data_uri(url)}})
+                elif "inline_data" in part:
+                    d = part["inline_data"]
+                    blocks.append({"type": "image_url", "image_url": {
+                        "url": _to_data_uri(d.get("data", ""), d.get("mime_type", ""))}})
+                elif "text" in part:
+                    blocks.append({"type": "text", "text": part["text"]})
+            if not blocks:
+                continue
+            if role == "assistant":  # assistant turns are plain text
+                out.append({"role": role, "content": "".join(b.get("text", "") for b in blocks)})
+            else:
+                out.append({"role": role, "content": blocks})
+        return out
+
+    def infer(
+        self,
+        contents: Iterable[Dict[str, Any]],
+        system_instruction: Optional[str] = None,
+        cfg: Optional[InferenceConfig] = None,
+    ) -> Dict[str, Any]:
+        import requests
+
+        cfg = cfg or InferenceConfig()
+        if os.environ.get("TEACHER_RULES", "0") == "1":
+            system_instruction = (system_instruction or "") + TEACHER_RULES
+        body: Dict[str, Any] = {
+            "model": self.model,
+            "messages": self.to_messages(contents, system_instruction),
+            "max_tokens": min(cfg.max_tokens, 8192),
+            "temperature": cfg.temperature,
+            "stop": ["</tool_call>", "</response>"],
+            "thinking": {"type": "enabled" if self.thinking else "disabled"},
+            # provider-specific extras, e.g. '{"enable_thinking": true}' for Qwen on Bailian
+            **json.loads(os.environ.get("TEACHER_EXTRA_BODY_JSON", "") or "{}"),
+        }
+        last = ""
+        for attempt in range(5):
+            try:
+                r = requests.post(f"{self.base}/chat/completions", json=body, timeout=600,
+                                  headers={"Authorization": f"Bearer {self.key}"})
+                if r.status_code == 200:
+                    j = r.json()
+                    ch = j["choices"][0]
+                    text = ch["message"].get("content") or ""
+                    reasoning = ch["message"].get("reasoning_content") or ""
+                    # With thinking on, DeepSeek sometimes puts the whole turn (incl. the tool call /
+                    # response tag) into reasoning_content and leaves content empty: recover it.
+                    if not text.strip() and ("<tool_call>" in reasoning or "<response>" in reasoning):
+                        tail = reasoning.split("</think>")[-1]
+                        text = tail if ("<tool_call>" in tail or "<response>" in tail) else reasoning
+                    # DeepSeek sometimes leaks its native function-call markup into the text.
+                    text = re.sub(r"</?\s*｜｜DSML｜｜[^>]*>\s*", "", text)
+                    # The API strips the stop sequence; restore it so the pipeline parses the tag.
+                    for tag in ("tool_call", "response"):
+                        if f"<{tag}>" in text and f"</{tag}>" not in text.split(f"<{tag}>")[-1]:
+                            text += f"</{tag}>"
+                    u = j.get("usage", {}) or {}
+                    finish = {"length": "MAX_TOKENS"}.get(ch.get("finish_reason"), "STOP")
+                    return {
+                        "candidates": [{"content": {"role": "model", "parts": [{"text": text}]},
+                                        "finishReason": finish}],
+                        "usageMetadata": {
+                            "promptTokenCount": u.get("prompt_tokens", 0),
+                            "candidatesTokenCount": u.get("completion_tokens", 0),
+                            "totalTokenCount": u.get("total_tokens", 0),
+                            "cachedTokenCount": u.get("prompt_cache_hit_tokens", 0),
+                        },
+                        "modelVersion": self.display_name,
+                        "reasoning_content": reasoning,
+                    }
+                last = f"HTTP {r.status_code}: {r.text[:200]}"
+                if r.status_code in (400, 401, 402, 403):
+                    break
+            except Exception as exc:  # noqa: BLE001
+                last = repr(exc)[:200]
+            time.sleep(3 * (attempt + 1))
+        logger.error("Teacher inference failed: %s", last)
+        return _empty_response(self.display_name, last)
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1208,8 @@ def build_runner(
         return ClaudeRunner(spec)
     if spec.family == "minimax":
         return MiniMaxRunner(spec)
+    if spec.family == "openai_compat":
+        return OpenAICompatRunner(spec)
     if spec.family == "qwen3_5" and spec.extra.get("backend") == "vllm":
         return Qwen35VLLMRunner(
             spec,
