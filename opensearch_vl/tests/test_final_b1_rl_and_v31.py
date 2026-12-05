@@ -522,7 +522,7 @@ class TestSummaryV1VsV31MockHTTP(unittest.TestCase):
         )
         self.assertEqual(
             hashlib.sha256(search.V5_PROMPT.encode("utf-8")).hexdigest(),
-            "af348b609827c7768fa4f64f8313b7a6962ea5c1f08fd5c932ebae46212ca5ec",
+            "f8b881cb398db42b8e59a59b4eebd472c067f46f5f9bfcbd7f230969b5c249e4",
         )
         for prompt in (search.V4_NOQ_PROMPT, search.V5_PROMPT):
             self.assertNotIn("Question Attribute Hint", prompt)
